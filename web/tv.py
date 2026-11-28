@@ -256,7 +256,7 @@ async def tv_config(request: Request):
         return _unauthorized()
     exchanges = [{"value": "a", "name": "沪深", "desc": "沪深A股"}]
     if _crypto_allowed(uid):
-        # 显示名跟随实际数据源(CRYPTO_SOURCE);value 为中性市场键 'crypto'
+        # 显示名跟随实际数据源(CRYPTO_SOURCE);value 为市场键 'binance'
         from ChanAnalyzer.binance_cache import crypto_source_label
         label = crypto_source_label()
         exchanges.append({"value": "binance", "name": label, "desc": f"{label}数字货币(现货)"})
