@@ -2326,16 +2326,7 @@
         document.getElementById('tvChartHint').textContent =
           `${isCrypto ? (info.source || '数字货币') + ' · ' + info.name + ' · 7×24' : info.name + ' · 日线/周线'} · 图上可搜索换股`;
         card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        // tv-chart.js 本体很小,直接加载;内部再懒加载 datafeed+charting_library
-        if (!window.TVChart) {
-          await new Promise((ok, err) => {
-            const s = document.createElement('script');
-            s.src = '/static/tv-chart.js?v=5';
-            s.onload = ok;
-            s.onerror = () => err(new Error('tv-chart.js 加载失败'));
-            document.head.appendChild(s);
-          }).catch(e => { alert(e.message); });
-        }
+        await loadTVChartModule();
         if (window.TVChart) window.TVChart.open(info.code, info.market || 'a');
       } finally {
         btn.disabled = false;
@@ -2646,6 +2637,23 @@
       }
     });
 
+    // ==================== TV图表脚本懒加载(公共) ====================
+    // tv-chart.js 只在首次用到时加载;TV图表/画到图表(实时+历史)三个入口共用,幂等
+    let _tvChartScriptPromise = null;
+    function loadTVChartModule() {
+      if (window.TVChart) return Promise.resolve();
+      if (!_tvChartScriptPromise) {
+        _tvChartScriptPromise = new Promise((ok, err) => {
+          const s = document.createElement('script');
+          s.src = '/static/tv-chart.js?v=13';
+          s.onload = ok;
+          s.onerror = () => err(new Error('tv-chart.js 加载失败'));
+          document.head.appendChild(s);
+        }).catch(e => { _tvChartScriptPromise = null; alert(e.message); });
+      }
+      return _tvChartScriptPromise;
+    }
+
     // ==================== 历史AI分析记录(复盘对照) ====================
     const AiHistory = (() => {
       let last = null;   // 最近一次分析的标的 {code, market, name}
@@ -2710,9 +2718,11 @@
             ? ` <button data-draw style="font-size:0.75em;padding:2px 8px;margin-left:8px;">📐 画到图表</button>` : ''}</div>` +
           `<div class="analyst-output">${renderMarkdown(rec.decision_text || '（无输出）')}</div>`;
         const drawBtn = body.querySelector('[data-draw]');
-        if (drawBtn) drawBtn.addEventListener('click', () => {
+        if (drawBtn) drawBtn.addEventListener('click', async () => {
+          await loadTVChartModule();
           if (!window.TVChart) return;
-          TVChart.drawAi(rec.code, rec.market, rec.classification.classes);
+          TVChart.drawAi(rec.code, rec.market, rec.classification.classes,
+            `AI 分类回看 · ${rec.name || rec.code} · ${rec.created_at}`);
           const card = document.getElementById('tvChartCard');
           if (card && card.style.display === 'none') {
             card.style.display = 'block';
@@ -2830,19 +2840,20 @@
             const cls = data.classification;
             if (drawBtn) {
               drawBtn.style.display = (cls && cls.classes && cls.classes.length) ? '' : 'none';
-              drawBtn.onclick = () => {
+              drawBtn.onclick = async () => {
                 const info = AiHistory.last;
                 if (!info) { alert('缺少标的上下文,请重新分析'); return; }
-                if (window.TVChart) {
-                  TVChart.drawAi(info.code, info.market, cls.classes);
-                  const card = document.getElementById('tvChartCard');
-                  if (card && card.style.display === 'none') {
-                    card.style.display = 'block';
-                    document.getElementById('tvChartHint').textContent =
-                      `${info.name || info.code} · AI 完全分类价位线已叠加`;
-                  }
-                  card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                await loadTVChartModule();
+                if (!window.TVChart) return;
+                TVChart.drawAi(info.code, info.market, cls.classes,
+                    `AI 完全分类 · ${info.name || info.code}`);
+                const card = document.getElementById('tvChartCard');
+                if (card && card.style.display === 'none') {
+                  card.style.display = 'block';
+                  document.getElementById('tvChartHint').textContent =
+                    `${info.name || info.code} · AI 完全分类价位线已叠加`;
                 }
+                card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
               };
             }
           }
