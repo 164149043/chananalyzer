@@ -262,7 +262,7 @@
       if (manager._pendingAi) {
         var pending = manager._pendingAi;
         manager._pendingAi = null;
-        manager.drawAiLines(pending.classes);
+        manager.drawAiLines(pending.classes, pending.title);
       }
 
       // 注: 不用 widget.headerReady()/createButton 加工具栏按钮——
@@ -292,67 +292,156 @@
     if (switchedToPending) {
       var pending = this._pendingAi;
       this._pendingAi = null;
-      this.drawAiLines(pending.classes);
+      this.drawAiLines(pending.classes, pending.title);
     }
     this.debouncedDrawChanlun();
   };
 
   // ==================== AI 完全分类价位线 ====================
 
+  var AI_DIR_COLOR = { up: "#26a69a", down: "#ef5350", range: "#e6b800" };
+  var AI_DIR_ARROW = { up: "↑", down: "↓", range: "→" };
+  var AI_LEGEND_ID = "ai_classification_legend";
+
+  function ensureAiLegendStyle() {
+    if (document.getElementById("ai-legend-style")) return;
+    var st = document.createElement("style");
+    st.id = "ai-legend-style";
+    document.head.appendChild(st);  // 必须插入文档才生效(曾漏掉此行致样式全失效)
+    st.textContent =
+      ".ai-legend{position:absolute;top:52px;right:12px;z-index:20;max-width:270px;" +
+      "background:rgba(13,16,20,.82);border:1px solid rgba(255,255,255,.12);border-radius:8px;" +
+      "padding:8px 10px;font-size:11.5px;color:#d5d8dd;box-shadow:0 2px 12px rgba(0,0,0,.4);" +
+      "pointer-events:auto;line-height:1.4;max-height:46%;overflow-y:auto;}" +
+      ".ai-legend .ai-lg-title{font-weight:600;color:#fff;margin-bottom:6px;font-size:12.5px;" +
+      "display:flex;align-items:center;gap:8px;}" +
+      ".ai-legend .ai-lg-close{margin-left:auto;cursor:pointer;border:none;background:none;" +
+      "color:#9aa0a8;font-size:13px;padding:0 2px;}" +
+      ".ai-legend .ai-lg-close:hover{color:#fff;}" +
+      ".ai-legend .ai-lg-row{display:flex;align-items:baseline;gap:6px;margin:4px 0;}" +
+      ".ai-legend .ai-lg-dot{display:inline-block;width:16px;height:3px;border-radius:2px;" +
+      "flex:none;position:relative;top:-3px;}" +
+      ".ai-legend .ai-lg-name{color:#fff;font-weight:500;}" +
+      ".ai-legend .ai-lg-pct{font-weight:600;}" +
+      ".ai-legend .ai-lg-sub{color:#9aa0a8;font-size:11px;}" +
+      ".ai-legend .ai-lg-fx{color:#ef5350;}";
+  }
+
   ChartManager.prototype.clearAiLines = function () {
-    this._aiPriceLines.forEach(function (line) {
-      try { line.remove(); } catch (e) { /* 图表已重置 */ }
+    var manager = this;
+    // 实体是 Promise<entityId>,复用缠论标注同款删除模式
+    this._aiPriceLines.forEach(function (idPromise) {
+      manager.removeEntityIfExist(idPromise);
     });
     this._aiPriceLines = [];
+    var legend = document.getElementById(AI_LEGEND_ID);
+    if (legend) legend.remove();
   };
 
+  /** 图表右上角图例:分类名/概率/关键位/失效价集中展示(线上不放文字,根治重叠) */
+  ChartManager.prototype.renderAiLegend = function (classes, title) {
+    var container = document.getElementById(this.id);
+    if (!container) return;
+    // absolute 定位基准:容器必须 relative,否则图例挂到页面级错误位置
+    if (getComputedStyle(container).position === "static") {
+      container.style.position = "relative";
+    }
+    ensureAiLegendStyle();
+    var old = document.getElementById(AI_LEGEND_ID);
+    if (old) old.remove();
+    var box = document.createElement("div");
+    box.className = "ai-legend";
+    box.id = AI_LEGEND_ID;
+    var html = ['<div class="ai-lg-title"><span>' + title + '</span>' +
+      '<button class="ai-lg-close" title="清除价位线">✕</button></div>'];
+    classes.forEach(function (c) {
+      var color = AI_DIR_COLOR[c.direction] || AI_DIR_COLOR.range;
+      var arrow = AI_DIR_ARROW[c.direction] || "→";
+      var lv = (c.levels || []).map(function (p) { return _fmtPrice(p); }).join(" / ");
+      html.push(
+        '<div class="ai-lg-row">' +
+        '<span class="ai-lg-dot" style="background:' + color + '"></span>' +
+        '<span class="ai-lg-name">' + arrow + " " + String(c.name).replace(/</g, "&lt;") + '</span>' +
+        '<span class="ai-lg-pct" style="color:' + color + '">' + c.probability + '%</span>' +
+        '</div>' +
+        '<div class="ai-lg-row" style="padding-left:22px;">' +
+        '<span class="ai-lg-sub">位 ' + lv +
+        (c.invalid != null ? ' <span class="ai-lg-fx">✕失效 ' + _fmtPrice(c.invalid) + '</span>' : "") +
+        '</span></div>'
+      );
+    });
+    box.innerHTML = html.join("");
+    var mgr = this;
+    box.querySelector(".ai-lg-close").addEventListener("click", function () {
+      mgr.clearAiLines();
+    });
+    container.appendChild(box);
+  };
+
+  function _fmtPrice(p) {
+    if (p == null || isNaN(p)) return "-";
+    return Math.abs(p) >= 1000 ? p.toLocaleString("zh-CN", { maximumFractionDigits: 0 })
+      : String(Math.round(p * 100) / 100);
+  }
+
   /** 画决策者完全分类的价位线:每类关键位(方向色)+失效价(红虚线加粗)。
-   * 只画 AI 给出的硬价位,不构造时间路径(时间推演是伪精确)。 */
-  ChartManager.prototype.drawAiLines = function (classes) {
+   * 线上不放文字(多类共用价位会叠);分类信息集中到右上角图例。
+   * 用 createShape('horizontal_line')——此库版本 IChartWidgetApi 无 createPriceLine。 */
+  ChartManager.prototype.drawAiLines = function (classes, legendTitle) {
     if (!this.chart || !classes || !classes.length) return;
     this.clearAiLines();
     var manager = this;
-    var DIR_COLOR = { up: "#26a69a", down: "#ef5350", range: "#e6b800" };
-    var DIR_ARROW = { up: "↑", down: "↓", range: "→" };
     classes.forEach(function (c) {
-      var color = DIR_COLOR[c.direction] || DIR_COLOR.range;
-      var arrow = DIR_ARROW[c.direction] || "→";
+      var color = AI_DIR_COLOR[c.direction] || AI_DIR_COLOR.range;
       (c.levels || []).forEach(function (price, i) {
         try {
-          manager._aiPriceLines.push(manager.chart.createPriceLine({
-            price: price, color: color, lineWidth: 1,
-            lineStyle: i === 0 ? 0 : 2,   // 首关键位实线,次位点线
-            axisLabelVisible: true,
-            title: arrow + c.probability + "% " + c.name + (i > 0 ? " ②" : ""),
-          }));
-        } catch (e) { /* 单条失败不阻断 */ }
+          manager._aiPriceLines.push(manager.chart.createShape(
+            { price: price },
+            {
+              shape: "horizontal_line", lock: true, disableSelection: true,
+              disableSave: true, disableUndo: true, showInObjectsTree: false,
+              overrides: {
+                linecolor: color,
+                linestyle: i === 0 ? 0 : 1,   // 首关键位实线,次位点线
+                linewidth: 1,
+              },
+            }
+          ));
+        } catch (e) { console.error('[drawAiLines] createShape 失败:', e); }
       });
       if (c.invalid != null && !isNaN(c.invalid)) {
         try {
-          manager._aiPriceLines.push(manager.chart.createPriceLine({
-            price: c.invalid, color: "#ef5350", lineWidth: 2,
-            lineStyle: 2,                  // 红虚线加粗 = 失效价
-            axisLabelVisible: true,
-            title: "✕失效 " + c.name,
-          }));
-        } catch (e) { /* 单条失败不阻断 */ }
+          manager._aiPriceLines.push(manager.chart.createShape(
+            { price: c.invalid },
+            {
+              shape: "horizontal_line", lock: true, disableSelection: true,
+              disableSave: true, disableUndo: true, showInObjectsTree: false,
+              overrides: {
+                linecolor: "#ef5350",
+                linestyle: 2,                 // 红虚线加粗 = 失效价
+                linewidth: 2,
+              },
+            }
+          ));
+        } catch (e) { console.error('[drawAiLines] createShape 失败:', e); }
       }
     });
+    this.renderAiLegend(classes, legendTitle || "AI 完全分类");
   };
 
   /** 外部入口:请求在指定标的上画分类线。图表未就绪/标的不符时缓存 pending。 */
-  ChartManager.prototype.requestAiLines = function (code, market, classes) {
+  ChartManager.prototype.requestAiLines = function (code, market, classes, title) {
     if (!this.widget) {
       // 图表还没建:交给 open() 懒加载,ready 后由 pending 钩子补画
-      this._pendingAi = { code: code, classes: classes };
+      this._pendingAi = { code: code, classes: classes, title: title };
       return;
     }
     if (this.currentCode === code && this.chart) {
       this._pendingAi = null;
-      this.drawAiLines(classes);
+      this.drawAiLines(classes, title);
     } else {
       // 图已开但在别的标的上:先切标的,切换完成由 handleSymbolChange 补画
-      this._pendingAi = { code: code, classes: classes };
+      this._pendingAi = { code: code, classes: classes, title: title };
       this.setSymbol(code, market);
     }
   };
@@ -361,6 +450,7 @@
     if (!interval) return;
     localStorage.setItem(LS_KEY_INTERVAL, interval);
     this.resetDrawRetry();
+    this.clearAiLines();  // 完全分类绑定周期,切周期后旧分类线是误导
     this.clear_draw_chanlun();
     this.debouncedDrawChanlun();
   };
@@ -616,18 +706,18 @@
   // ==================== 对外接口 ====================
 
   /** 在图表上画 AI 完全分类价位线(图表未开时自动缓存,打开后补画) */
-  function drawAi(code, market, classes) {
+  function drawAi(code, market, classes, title) {
     if (!manager) {
       // 图表从未打开:先走 open 懒加载流程(内部 init 后 manager 就绪,pending 生效)
       open(code, market);
-      if (manager) manager._pendingAi = { code: code, classes: classes };
+      if (manager) manager._pendingAi = { code: code, classes: classes, title: title };
       else {
         // open 正在异步加载脚本:暂存到模块级,loadScript 完成建 manager 后由 ready 钩子消费
-        pendingAiBootstrap = { code: code, classes: classes };
+        pendingAiBootstrap = { code: code, classes: classes, title: title };
       }
       return;
     }
-    manager.requestAiLines(code, market, classes);
+    manager.requestAiLines(code, market, classes, title);
   }
 
   function clearAi() {
@@ -635,7 +725,7 @@
     pendingAiBootstrap = null;
   }
 
-  window.TVChart = { open: open, layouts: layouts, refresh: refresh, drawAi: drawAi, clearAi: clearAi };
+  window.TVChart = { open: open, layouts: layouts, refresh: refresh, drawAi: drawAi, clearAi: clearAi, _mgr: function () { return manager; } };
 
   function layouts() {
     if (manager) manager.showLayoutDialog();
