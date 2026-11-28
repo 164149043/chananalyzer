@@ -1616,6 +1616,57 @@ async def resolve_stock(q: str = "", user_id: int = Depends(get_current_user)):
     return {"error": f"未找到股票: {q}"}
 
 
+def _recent_kline_table(market: str, code: str, kl_type: str, limit: int = 20) -> str:
+    """查库取最近 N 根K线生成 Markdown 表格(时间/OHLC/成交量/MA5/MA10),
+    拼进分析师上下文——缠论结构数据之外补充原始行情与均线状态。失败返回空串(不阻断分析)。"""
+    try:
+        from ChanAnalyzer.database import KLineData as _K
+        with get_db() as db:
+            rows = (db.query(_K).filter(_K.market == market, _K.code == code,
+                                        _K.kl_type == kl_type)
+                    .order_by(_K.timestamp.desc()).limit(limit + 10).all())
+        if not rows:
+            return ""
+        rows = rows[::-1]  # 升序(旧->新)
+        closes = [r.close for r in rows]
+
+        def _fmt(v):
+            if v is None:
+                return "-"
+            return f"{v:.2f}" if abs(v) >= 1 else f"{v:.6g}"
+
+        lines = ["| 时间 | 开盘 | 最高 | 最低 | 收盘 | 成交量 | MA5 | MA10 |",
+                 "|:---:|---:|---:|---:|---:|---:|---:|---:|"]
+        for i, r in enumerate(rows):
+            ma5 = _fmt(sum(closes[i - 4:i + 1]) / 5) if i >= 4 else "-"
+            ma10 = _fmt(sum(closes[i - 9:i + 1]) / 10) if i >= 9 else "-"
+            dt = r.date if len(r.date) <= 16 else r.date[:16]
+            lines.append(f"| {dt} | {_fmt(r.open)} | {_fmt(r.high)} | {_fmt(r.low)} | "
+                         f"{_fmt(r.close)} | {_fmt(r.volume)} | {ma5} | {ma10} |")
+        return "\n".join(lines)
+    except Exception as e:
+        print(f"[kline_table] 生成K线上下文失败(跳过): {e}")
+        return ""
+
+
+def _save_ai_record(user_id, market, code, name, kl_type, status,
+                    a_text="", b_text="", d_text="", models="", duration=0.0):
+    """AI 分析结果落库(回溯复盘)。失败只打日志,绝不影响分析流程。"""
+    try:
+        from ChanAnalyzer.database import AIAnalysisRecord
+        with get_db() as db:
+            db.add(AIAnalysisRecord(
+                user_id=user_id, market=market, code=code, name=name or code,
+                kl_type=kl_type, status=status,
+                analyst_a_text=a_text or None, analyst_b_text=b_text or None,
+                decision_text=d_text or None, models=models or None,
+                duration=round(duration, 1),
+            ))
+            db.commit()
+    except Exception as e:
+        print(f"[ai_record] 落库失败(不影响分析): {e}")
+
+
 def get_stock_name_by_code(code: str) -> str:
     """根据股票代码获取股票名称"""
     try:
@@ -1838,8 +1889,13 @@ async def stream_analyze_stock(code: str, temperatures: Dict[str, float] = None,
         MultiAIAnalyzer = import_multi_ai_analyzer()
         ai_analyzer = MultiAIAnalyzer()
 
-        # 4. 格式化分析数据
+        # 4. 格式化分析数据(缠论结构 + 原始K线/均线上下文——后者为原始行情补充)
         analysis_data = ai_analyzer.format_analysis_data(analysis, money_flow, realtime_quote)
+        kline_tbl = _recent_kline_table(market, code, kl_period)
+        if kline_tbl:
+            analysis_data += ("\n\n## 最近原始K线与均线\n"
+                              "按时间升序,MA5/MA10 为收盘价均线(供辅助判断动能与短期趋势)。\n\n"
+                              + kline_tbl)
 
         # 获取温度配置
         temp_a = temperatures.get('analyst_a', 0.3) if temperatures else 0.3
@@ -1920,6 +1976,9 @@ async def stream_analyze_stock(code: str, temperatures: Dict[str, float] = None,
                 except Exception as e:
                     print(f"[refund] 回退 AI 次数失败: {e}")
             yield f"data: {json.dumps({'event': 'error', 'message': '两位分析师均分析失败，请稍后重试'})}\n\n"
+            _save_ai_record(user_id, market, code, resolved_name, kl_period,
+                            status='failed', duration=analyst_time,
+                            models="|".join(m for m in models[:2]))
             yield f"data: {json.dumps({'event': 'complete', 'status': 'error'})}\n\n"
             return
 
@@ -1993,7 +2052,20 @@ async def stream_analyze_stock(code: str, temperatures: Dict[str, float] = None,
             'total': analyst_time + decision_time
         }
 
-        yield f"data: {json.dumps({'event': 'decision_done', 'decision': decision_full, 'timing': timing})}\n\n"
+        # 解析完全分类(供前端画价位线;解析失败为 None,前端自动降级纯文本)
+        from ChanAnalyzer.prompts.decision_maker import parse_classification
+        classification = parse_classification(decision_full)
+
+        yield f"data: {json.dumps({'event': 'decision_done', 'decision': decision_full, 'timing': timing,
+                                   'classification': classification}, ensure_ascii=False)}\n\n"
+        # 落库(回溯复盘):三位输出全文+模型+耗时;失败不影响返回
+        _save_ai_record(
+            user_id, market, code, resolved_name, kl_period, status='completed',
+            a_text=analyst_opinions[0], b_text=analyst_opinions[1], d_text=decision_full,
+            models="|".join([models[0] if models else "", models[1] if len(models) > 1 else "",
+                             ai_analyzer.config['decision_maker']['model']]),
+            duration=timing['total'],
+        )
         yield f"data: {json.dumps({'event': 'complete', 'status': 'done'})}\n\n"
 
     except Exception as e:
@@ -2061,6 +2133,42 @@ async def analyze_stock(request: AnalyzeRequest, user_id: int = Depends(get_curr
             "X-Accel-Buffering": "no",          # 禁止 nginx 反代缓冲（否则 SSE 会一次性吐出）
         },
     )
+
+
+@app.get("/api/ai/records")
+async def list_ai_records(code: str = "", market: str = "", page: int = 1,
+                          limit: int = 10, user_id: int = Depends(get_current_user)):
+    """当前用户的历史 AI 分析记录(可选按标的/市场过滤,时间倒序分页)"""
+    from ChanAnalyzer.database import AIAnalysisRecord
+    limit = max(1, min(limit, 50))
+    page = max(1, page)
+    with get_db() as db:
+        q = db.query(AIAnalysisRecord).filter(AIAnalysisRecord.user_id == user_id)
+        if code:
+            q = q.filter(AIAnalysisRecord.code == code.strip().upper()
+                         if market == "binance" else code.strip())
+        if market:
+            q = q.filter(AIAnalysisRecord.market == market)
+        total = q.count()
+        rows = (q.order_by(AIAnalysisRecord.created_at.desc())
+                .offset((page - 1) * limit).limit(limit).all())
+        return {"total": total, "page": page, "records": [r.to_dict() for r in rows]}
+
+
+@app.delete("/api/ai/records/{record_id}")
+async def delete_ai_record(record_id: int, user_id: int = Depends(get_current_user)):
+    """删除自己的一条分析记录(admin 可删任意)"""
+    from ChanAnalyzer.database import AIAnalysisRecord
+    with get_db() as db:
+        rec = db.query(AIAnalysisRecord).filter(AIAnalysisRecord.id == record_id).first()
+        if rec is None:
+            raise HTTPException(status_code=404, detail="记录不存在")
+        user = get_user_by_id(db, user_id)
+        if rec.user_id != user_id and (user is None or user.role != "admin"):
+            raise HTTPException(status_code=403, detail="只能删除自己的记录")
+        db.delete(rec)
+        db.commit()
+    return {"ok": True}
 
 
 if __name__ == "__main__":
