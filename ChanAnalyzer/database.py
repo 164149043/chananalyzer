@@ -207,6 +207,52 @@ class KLineData(Base):
         )
 
 
+class AIAnalysisRecord(Base):
+    """AI 分析结果落库(回溯复盘用)
+
+    只存三位输出文本,不存 prompt 全文(缠论数据+K线表 token 大,防库膨胀);
+    失败也落一条 status=failed,便于回看失败率。create_all 自动建表,无需迁移。
+    """
+    __tablename__ = "ai_analysis_records"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, nullable=False, index=True)      # 触发分析的用户
+    market = Column(String(8), nullable=False, default='a')     # 'a' / 'binance'
+    code = Column(String(16), nullable=False, index=True)       # 股票代码 / 币符号
+    name = Column(String(32), nullable=True)                    # 显示名
+    kl_type = Column(String(10), nullable=False, default='DAY') # 分析周期
+    status = Column(String(16), nullable=False, default='completed')  # completed / failed
+    analyst_a_text = Column(Text, nullable=True)
+    analyst_b_text = Column(Text, nullable=True)
+    decision_text = Column(Text, nullable=True)
+    models = Column(String(192), nullable=True)                 # "分析师A模型|分析师B模型|决策者模型"
+    duration = Column(Float, nullable=True)                     # 总耗时(秒)
+    created_at = Column(DateTime, default=datetime.now, index=True)
+
+    def to_dict(self) -> dict:
+        # 现解析 decision_text 补完全分类(供前端历史记录画价位线;失败为 None)
+        try:
+            from ChanAnalyzer.prompts.decision_maker import parse_classification
+            classification = parse_classification(self.decision_text or '')
+        except Exception:
+            classification = None
+        return {
+            'id': self.id,
+            'market': self.market,
+            'code': self.code,
+            'name': self.name,
+            'kl_type': self.kl_type,
+            'status': self.status,
+            'analyst_a_text': self.analyst_a_text or '',
+            'analyst_b_text': self.analyst_b_text or '',
+            'decision_text': self.decision_text or '',
+            'classification': classification,
+            'models': (self.models or '').split('|') if self.models else [],
+            'duration': self.duration,
+            'created_at': self.created_at.strftime('%Y-%m-%d %H:%M') if self.created_at else '',
+        }
+
+
 # 周期类型名称映射
 KL_TYPE_NAME = {
     KL_TYPE.K_1M: "1M",
