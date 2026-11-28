@@ -199,6 +199,8 @@
     this.debouncedDrawChanlun = debounce(this.draw_chanlun.bind(this), 1000);
     this._drawRetryTimer = null;
     this._drawRetryCount = 0;
+    this._aiPriceLines = [];   // AI 完全分类价位线(createPriceLine 实体)
+    this._pendingAi = null;    // 图表未就绪时缓存的待画数据 {code, classes}
   }
 
   ChartManager.prototype.init = function (code, market) {
@@ -256,6 +258,13 @@
         manager.handleVisibleRangeChange();
       });
 
+      // 图表就绪后补画等待中的 AI 价位线(分析先完成、图表后打开的场景)
+      if (manager._pendingAi) {
+        var pending = manager._pendingAi;
+        manager._pendingAi = null;
+        manager.drawAiLines(pending.classes);
+      }
+
       // 注: 不用 widget.headerReady()/createButton 加工具栏按钮——
       // 该路径在此库版本+当前 feature 配置下不再 resolve(headerReady 挂起,按钮静默不出现)。
       // 自定义按钮由页面卡片头部提供(见 index.html 的 tvLayoutBtn)。
@@ -273,10 +282,79 @@
   ChartManager.prototype.handleSymbolChange = function (symbol) {
     if (!symbol || !symbol.ticker) return;
     var parts = String(symbol.ticker).split(":");
-    if (parts.length === 2) this.currentCode = parts[1];
+    var newCode = parts.length === 2 ? parts[1] : this.currentCode;
+    var switchedToPending = this._pendingAi && this._pendingAi.code === newCode;
+    this.currentCode = newCode;
     this.resetDrawRetry();
     this.clear_draw_chanlun();
+    this.clearAiLines();
+    // 刚切到 pending 目标标的(分析完成后才打开/切换图表的场景)→ 补画
+    if (switchedToPending) {
+      var pending = this._pendingAi;
+      this._pendingAi = null;
+      this.drawAiLines(pending.classes);
+    }
     this.debouncedDrawChanlun();
+  };
+
+  // ==================== AI 完全分类价位线 ====================
+
+  ChartManager.prototype.clearAiLines = function () {
+    this._aiPriceLines.forEach(function (line) {
+      try { line.remove(); } catch (e) { /* 图表已重置 */ }
+    });
+    this._aiPriceLines = [];
+  };
+
+  /** 画决策者完全分类的价位线:每类关键位(方向色)+失效价(红虚线加粗)。
+   * 只画 AI 给出的硬价位,不构造时间路径(时间推演是伪精确)。 */
+  ChartManager.prototype.drawAiLines = function (classes) {
+    if (!this.chart || !classes || !classes.length) return;
+    this.clearAiLines();
+    var manager = this;
+    var DIR_COLOR = { up: "#26a69a", down: "#ef5350", range: "#e6b800" };
+    var DIR_ARROW = { up: "↑", down: "↓", range: "→" };
+    classes.forEach(function (c) {
+      var color = DIR_COLOR[c.direction] || DIR_COLOR.range;
+      var arrow = DIR_ARROW[c.direction] || "→";
+      (c.levels || []).forEach(function (price, i) {
+        try {
+          manager._aiPriceLines.push(manager.chart.createPriceLine({
+            price: price, color: color, lineWidth: 1,
+            lineStyle: i === 0 ? 0 : 2,   // 首关键位实线,次位点线
+            axisLabelVisible: true,
+            title: arrow + c.probability + "% " + c.name + (i > 0 ? " ②" : ""),
+          }));
+        } catch (e) { /* 单条失败不阻断 */ }
+      });
+      if (c.invalid != null && !isNaN(c.invalid)) {
+        try {
+          manager._aiPriceLines.push(manager.chart.createPriceLine({
+            price: c.invalid, color: "#ef5350", lineWidth: 2,
+            lineStyle: 2,                  // 红虚线加粗 = 失效价
+            axisLabelVisible: true,
+            title: "✕失效 " + c.name,
+          }));
+        } catch (e) { /* 单条失败不阻断 */ }
+      }
+    });
+  };
+
+  /** 外部入口:请求在指定标的上画分类线。图表未就绪/标的不符时缓存 pending。 */
+  ChartManager.prototype.requestAiLines = function (code, market, classes) {
+    if (!this.widget) {
+      // 图表还没建:交给 open() 懒加载,ready 后由 pending 钩子补画
+      this._pendingAi = { code: code, classes: classes };
+      return;
+    }
+    if (this.currentCode === code && this.chart) {
+      this._pendingAi = null;
+      this.drawAiLines(classes);
+    } else {
+      // 图已开但在别的标的上:先切标的,切换完成由 handleSymbolChange 补画
+      this._pendingAi = { code: code, classes: classes };
+      this.setSymbol(code, market);
+    }
   };
 
   ChartManager.prototype.handleIntervalChange = function (interval) {
@@ -489,6 +567,7 @@
   // ==================== 资源懒加载 ====================
 
   var manager = null;
+  var pendingAiBootstrap = null;  // 图表脚本加载前的待画分类线(加载完 init 后消费)
 
   function loadScript(src) {
     return new Promise(function (resolve, reject) {
@@ -513,8 +592,16 @@
       loadScript("/static/datafeeds/udf/dist/bundle.js")
         .then(function () { return loadScript("/static/charting_library/charting_library.standalone.js"); })
         .then(function () {
-          if (!manager) manager = new ChartManager("tv_chart_container").init(code, market);
-          else manager.setSymbol(code, market);
+          if (!manager) {
+            manager = new ChartManager("tv_chart_container").init(code, market);
+            // init 同步返回,ready 回调在其后触发:此时挂 pending 能被消费
+            if (pendingAiBootstrap && pendingAiBootstrap.code === code) {
+              manager._pendingAi = pendingAiBootstrap;
+            }
+            pendingAiBootstrap = null;
+          } else {
+            manager.setSymbol(code, market);
+          }
         })
         .catch(function (e) {
           el.innerHTML = '<div style="padding:40px;color:#e74c3c;text-align:center">图表资源加载失败: ' +
@@ -528,7 +615,27 @@
 
   // ==================== 对外接口 ====================
 
-  window.TVChart = { open: open, layouts: layouts, refresh: refresh };
+  /** 在图表上画 AI 完全分类价位线(图表未开时自动缓存,打开后补画) */
+  function drawAi(code, market, classes) {
+    if (!manager) {
+      // 图表从未打开:先走 open 懒加载流程(内部 init 后 manager 就绪,pending 生效)
+      open(code, market);
+      if (manager) manager._pendingAi = { code: code, classes: classes };
+      else {
+        // open 正在异步加载脚本:暂存到模块级,loadScript 完成建 manager 后由 ready 钩子消费
+        pendingAiBootstrap = { code: code, classes: classes };
+      }
+      return;
+    }
+    manager.requestAiLines(code, market, classes);
+  }
+
+  function clearAi() {
+    if (manager) { manager.clearAiLines(); manager._pendingAi = null; }
+    pendingAiBootstrap = null;
+  }
+
+  window.TVChart = { open: open, layouts: layouts, refresh: refresh, drawAi: drawAi, clearAi: clearAi };
 
   function layouts() {
     if (manager) manager.showLayoutDialog();
