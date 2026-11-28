@@ -1301,6 +1301,7 @@
           <div class="btn-group">
             <button class="btn btn-primary" id="tvChartBtn">📊 TV图表</button>
             <button class="btn btn-primary" id="analyzeBtn">🤖 AI分析</button>
+            <button class="btn" id="aiHistoryBtn" title="查看当前标的的历史AI分析记录(复盘对照)">📋 历史分析</button>
           </div>
         </div>
 
@@ -1356,7 +1357,11 @@
 
         <!-- 决策者区域 -->
         <div class="card">
-          <div class="card-title">🧠 决策者</div>
+          <div class="card-title" style="display:flex;align-items:center;">
+            <span>🧠 决策者</span>
+            <button id="aiDrawBtn" style="display:none;margin-left:auto;font-size:0.78em;padding:4px 10px;"
+              title="把完全分类的关键位/失效价画到TV图表(价格线)">📐 画到图表</button>
+          </div>
           <div class="temp-control">
             <div class="temp-header">
               <span class="temp-label">温度</span>
@@ -1367,6 +1372,17 @@
           <div class="analyst-output" id="decisionOutput">
             等待分析师完成...
           </div>
+        </div>
+
+        <!-- 历史AI分析记录(复盘对照) -->
+        <div class="card" id="aiHistoryCard" style="display: none;">
+          <div class="card-title" style="display:flex;align-items:center;">
+            <span>📋 历史分析记录</span>
+            <span id="aiHistoryHint" style="font-size:0.8em;color:var(--text-tertiary);margin-left:12px;"></span>
+            <button onclick="AiHistory.close()" title="收起历史记录"
+              style="margin-left:auto;font-size:0.78em;padding:4px 10px;">✕ 关闭</button>
+          </div>
+          <div id="aiHistoryList"></div>
         </div>
       </div>
 
@@ -2314,7 +2330,7 @@
         if (!window.TVChart) {
           await new Promise((ok, err) => {
             const s = document.createElement('script');
-            s.src = '/static/tv-chart.js?v=4';
+            s.src = '/static/tv-chart.js?v=5';
             s.onload = ok;
             s.onerror = () => err(new Error('tv-chart.js 加载失败'));
             document.head.appendChild(s);
@@ -2630,11 +2646,116 @@
       }
     });
 
+    // ==================== 历史AI分析记录(复盘对照) ====================
+    const AiHistory = (() => {
+      let last = null;   // 最近一次分析的标的 {code, market, name}
+      const PERIOD_CN = { '1M': '1分钟', '5M': '5分钟', '15M': '15分钟', '30M': '30分钟',
+                          '60M': '60分钟', '4H': '4小时', 'DAY': '日线', 'WEEK': '周线' };
+
+      function track(meta) {
+        if (meta && meta.code) last = { code: meta.code, market: meta.market || 'a', name: meta.name || meta.code };
+      }
+
+      function esc(s) {
+        return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      }
+
+      async function load() {
+        const listEl = document.getElementById('aiHistoryList');
+        const hintEl = document.getElementById('aiHistoryHint');
+        listEl.innerHTML = '<div class="loading">加载中...</div>';
+        try {
+          const params = new URLSearchParams();
+          if (last) { params.set('code', last.code); params.set('market', last.market); }
+          const res = await AuthManager.fetch('/api/ai/records?' + params.toString());
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || '加载失败');
+          hintEl.textContent = last ? `${last.name} · 共 ${data.total} 条` : `全部标的 · 共 ${data.total} 条`;
+          if (!data.records.length) {
+            listEl.innerHTML = '<div style="color:var(--text-tertiary);padding:16px 4px;">暂无记录——完成一次 AI 分析后自动保存到这里</div>';
+            return;
+          }
+          listEl.innerHTML = '';
+          data.records.forEach(rec => listEl.appendChild(renderItem(rec)));
+        } catch (e) {
+          listEl.innerHTML = `<div style="color:var(--danger,#e74c3c);padding:12px 4px;">加载失败: ${esc(e.message)}</div>`;
+        }
+      }
+
+      function renderItem(rec) {
+        const item = document.createElement('div');
+        item.style.cssText = 'border:1px solid var(--border-color,#333);border-radius:8px;margin:8px 0;overflow:hidden;';
+        const periodCn = PERIOD_CN[rec.kl_type] || rec.kl_type;
+        const summary = (rec.decision_text || '（无决策输出）').split('\n').find(l => l.trim()) || '';
+        const head = document.createElement('div');
+        head.style.cssText = 'display:flex;align-items:center;gap:10px;padding:10px 14px;cursor:pointer;background:var(--bg-secondary,rgba(255,255,255,0.03));';
+        head.innerHTML =
+          `<span style="color:var(--text-tertiary);font-size:0.85em;white-space:nowrap;">${esc(rec.created_at)}</span>` +
+          `<span style="font-weight:600;">${esc(rec.name || rec.code)}</span>` +
+          `<span style="font-size:0.8em;color:var(--text-tertiary);">${esc(periodCn)}</span>` +
+          (rec.status !== 'completed'
+            ? `<span style="font-size:0.78em;color:var(--danger,#e74c3c);">失败</span>` : '') +
+          `<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-secondary,#aaa);font-size:0.85em;">${esc(summary.slice(0, 80))}</span>` +
+          `<button data-del style="font-size:0.75em;padding:2px 8px;flex-shrink:0;">删除</button>`;
+        const body = document.createElement('div');
+        body.style.cssText = 'display:none;padding:6px 14px 14px;';
+        body.innerHTML =
+          `<div style="margin:8px 0 4px;font-weight:600;">分析师 A${rec.models && rec.models[0] ? ` <span style="font-weight:400;color:var(--text-tertiary);font-size:0.8em;">${esc(rec.models[0])}</span>` : ''}</div>` +
+          `<div class="analyst-output">${renderMarkdown(rec.analyst_a_text || '（无输出）')}</div>` +
+          `<div style="margin:12px 0 4px;font-weight:600;">分析师 B${rec.models && rec.models[1] ? ` <span style="font-weight:400;color:var(--text-tertiary);font-size:0.8em;">${esc(rec.models[1])}</span>` : ''}</div>` +
+          `<div class="analyst-output">${renderMarkdown(rec.analyst_b_text || '（无输出）')}</div>` +
+          `<div style="margin:12px 0 4px;font-weight:600;">决策者${rec.models && rec.models[2] ? ` <span style="font-weight:400;color:var(--text-tertiary);font-size:0.8em;">${esc(rec.models[2])}</span>` : ''}` +
+          `${rec.duration ? ` <span style="font-weight:400;color:var(--text-tertiary);font-size:0.8em;">耗时 ${rec.duration}s</span>` : ''}` +
+          `${rec.classification && rec.classification.classes && rec.classification.classes.length
+            ? ` <button data-draw style="font-size:0.75em;padding:2px 8px;margin-left:8px;">📐 画到图表</button>` : ''}</div>` +
+          `<div class="analyst-output">${renderMarkdown(rec.decision_text || '（无输出）')}</div>`;
+        const drawBtn = body.querySelector('[data-draw]');
+        if (drawBtn) drawBtn.addEventListener('click', () => {
+          if (!window.TVChart) return;
+          TVChart.drawAi(rec.code, rec.market, rec.classification.classes);
+          const card = document.getElementById('tvChartCard');
+          if (card && card.style.display === 'none') {
+            card.style.display = 'block';
+            document.getElementById('tvChartHint').textContent =
+              `${rec.name || rec.code} · 历史分类(${rec.created_at})价位线已叠加`;
+          }
+          card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        });
+        head.addEventListener('click', (e) => {
+          if (e.target.closest('[data-del]')) return;
+          body.style.display = body.style.display === 'none' ? 'block' : 'none';
+        });
+        head.querySelector('[data-del]').addEventListener('click', async (e) => {
+          e.stopPropagation();
+          if (!confirm('删除这条分析记录?')) return;
+          try {
+            const res = await AuthManager.fetch('/api/ai/records/' + rec.id, { method: 'DELETE' });
+            if (!res.ok) throw new Error('删除失败');
+            load();
+          } catch (err) { alert(err.message); }
+        });
+        item.appendChild(head); item.appendChild(body);
+        return item;
+      }
+
+      function open() {
+        const card = document.getElementById('aiHistoryCard');
+        card.style.display = 'block';
+        card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        load();
+      }
+      function close() { document.getElementById('aiHistoryCard').style.display = 'none'; }
+
+      document.getElementById('aiHistoryBtn')?.addEventListener('click', open);
+      return { track, open, close, get last() { return last; } };
+    })();
+
     function handleSSEEvent(data) {
       switch (data.event) {
         case 'meta':
           // 后端回传实际分析的市场/周期(A股固定日线;币按所选周期)
           {
+            AiHistory.track(data);
             const tip = document.getElementById('analyzeTip')?.querySelector('.tip-text');
             if (tip) {
               tip.textContent = `分析进行中 · ${data.name || data.code} · ${data.period_cn || data.period}` +
@@ -2702,6 +2823,28 @@
             decisionOutput.innerHTML = renderMarkdown(decisionOutput.textContent);
             highlightText(decisionOutput);
             decisionOutput.dataset.received = 'true';
+          }
+          // 完全分类解析成功 → 显示"画到图表"按钮(解析失败则隐藏,纯文本降级)
+          {
+            const drawBtn = document.getElementById('aiDrawBtn');
+            const cls = data.classification;
+            if (drawBtn) {
+              drawBtn.style.display = (cls && cls.classes && cls.classes.length) ? '' : 'none';
+              drawBtn.onclick = () => {
+                const info = AiHistory.last;
+                if (!info) { alert('缺少标的上下文,请重新分析'); return; }
+                if (window.TVChart) {
+                  TVChart.drawAi(info.code, info.market, cls.classes);
+                  const card = document.getElementById('tvChartCard');
+                  if (card && card.style.display === 'none') {
+                    card.style.display = 'block';
+                    document.getElementById('tvChartHint').textContent =
+                      `${info.name || info.code} · AI 完全分类价位线已叠加`;
+                  }
+                  card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                }
+              };
+            }
           }
           break;
 
